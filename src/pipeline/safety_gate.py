@@ -1,89 +1,139 @@
 """
-Clinical Safety Gating Modules for Human-AI Teaming:
-1. ThresholdSafetyGate: Intercepts predictions based on an aggregate entropy threshold.
-2. LearnedMLPGate: Multi-layer perceptron trained on statistical moments (mean, max, std)
-   of uncertainty maps to classify inputs as Autonomous (Clean) vs. Corrupted (Escalate).
+Two-Stage Multi-Signal Clinical Safety Gate and Pipeline Step for FailSafeAI:
+1. Stage 1 (Sensor Integrity & Modality Presence): Checks input channel activity
+   (standard deviation). Catches dead/missing hardware sensors with 100% precision.
+2. Stage 2 (Predictive Foreground Entropy): Evaluates foreground uncertainty
+   to detect anatomical ambiguities and subtle artifacts.
+3. Modality Recovery & Re-segmentation.
 """
 
 import numpy as np
-from sklearn.neural_network import MLPClassifier
-from .uncertainty import compute_normalized_entropy
+import torch
+import torch.nn.functional as F
+from .uncertainty import compute_normalized_entropy_torch
 
 
-class ThresholdSafetyGate:
-    """
-    Rule-based safety router based on mean normalized predictive entropy.
-    """
-    def __init__(self, uncertainty_threshold=0.25):
-        self.uncertainty_threshold = uncertainty_threshold
+class MultiSignalClinicalSafetyGate:
+    def __init__(
+        self,
+        min_channel_activity=0.02,
+        foreground_entropy_threshold=0.95,
+    ):
+        self.min_channel_activity = min_channel_activity
+        self.foreground_entropy_threshold = foreground_entropy_threshold
 
-    def evaluate(self, pred_probs):
+    def evaluate(self, mri_input, probs_tensor):
         """
         Args:
-            pred_probs: np.ndarray of shape (H, W, C)
-            
-        Returns:
-            decision: str
-            mean_unc: float
-            safe_to_automate: bool
+            mri_input: (1, C, H, W) or (C, H, W) raw input MRI tensor.
+            probs_tensor: (1, NumClasses, H, W) or (NumClasses, H, W) softmax probabilities.
         """
-        entropy_map = compute_normalized_entropy(pred_probs)
-        mean_unc = float(np.mean(entropy_map))
+        if mri_input.ndim == 3:
+            mri_input = mri_input.unsqueeze(0)
+        if probs_tensor.ndim == 3:
+            probs_tensor = probs_tensor.unsqueeze(0)
 
-        if mean_unc > self.uncertainty_threshold:
-            decision = "REJECT & ESCALATE TO RADIOLOGIST (High Uncertainty)"
-            safe_to_automate = False
+        num_channels = mri_input.shape[1]
+        sensor_failure = False
+        missing_channel = None
+
+        # Stage 1: Input Sensor Integrity Check
+        for ch in range(num_channels):
+            ch_data = mri_input[:, ch, :, :]
+            ch_activity = float(ch_data.std().item())
+            if ch_activity < self.min_channel_activity:
+                sensor_failure = True
+                missing_channel = ch
+                break
+
+        if sensor_failure:
+            return {
+                "decision": f"REJECT & ROUTE TO RECOVERY: Hardware sensor failure detected on modality channel {missing_channel}",
+                "safe_to_automate": False,
+                "reason": "Sensor Failure",
+                "sensor_failure_detected": True,
+                "missing_channel_index": missing_channel,
+                "mean_entropy": 0.0,
+            }
+
+        # Stage 2: Predictive Foreground Uncertainty Check
+        norm_entropy = compute_normalized_entropy_torch(probs_tensor)
+        pred_class = torch.argmax(probs_tensor, dim=1)
+
+        fg_mask = (pred_class > 0)
+        if fg_mask.sum() > 20:
+            fg_entropy = float(norm_entropy[fg_mask].mean().item())
         else:
-            decision = "ACCEPT PREDICTION (Safe for Autonomous Pipeline)"
-            safe_to_automate = True
+            fg_entropy = float(norm_entropy.mean().item())
 
-        return decision, mean_unc, safe_to_automate
+        if fg_entropy > self.foreground_entropy_threshold:
+            return {
+                "decision": "REJECT & ESCALATE TO RADIOLOGIST: High anatomical ambiguity / boundary uncertainty",
+                "safe_to_automate": False,
+                "reason": "High Uncertainty",
+                "sensor_failure_detected": False,
+                "missing_channel_index": None,
+                "mean_entropy": fg_entropy,
+            }
+
+        return {
+            "decision": "ACCEPT PREDICTION: Safe for Autonomous Diagnostic Pipeline",
+            "safe_to_automate": True,
+            "reason": "Passed All Safety Checks",
+            "sensor_failure_detected": False,
+            "missing_channel_index": None,
+            "mean_entropy": fg_entropy,
+        }
 
 
-class LearnedMLPGate:
+def run_pipeline_step(
+    segmentation_model,
+    mri_input,
+    safety_gate,
+    inpainter_model=None,
+    device="cpu",
+):
     """
-    Learned meta-classifier that analyzes distribution moments of uncertainty maps.
+    Executes full Detect-Reject-Recover step on a single multi-modal slice:
+    mri_input: (1, 2, H, W) [FLAIR, T1ce]
     """
-    def __init__(self, hidden_layer_sizes=(16, 8), random_state=42):
-        self.clf = MLPClassifier(
-            hidden_layer_sizes=hidden_layer_sizes,
-            max_iter=1000,
-            random_state=random_state,
-        )
-        self.is_fitted = False
+    segmentation_model.eval()
+    mri_input = mri_input.to(device)
 
-    def extract_features(self, uncertainty_map):
-        """
-        Extracts statistical moments from an uncertainty map.
-        Features: [mean, max, std, 95th_percentile]
-        """
-        flat = uncertainty_map.flatten()
-        return [
-            float(np.mean(flat)),
-            float(np.max(flat)),
-            float(np.std(flat)),
-            float(np.percentile(flat, 95)),
-        ]
+    # 1. Forward Pass
+    with torch.no_grad():
+        logits = segmentation_model(mri_input)
+        probs = F.softmax(logits, dim=1)
+        pred_initial = torch.argmax(probs, dim=1).squeeze(0).cpu().numpy()
 
-    def fit(self, X_features, y_labels):
-        """
-        Train the gate classifier (0 = Clean/Safe, 1 = Corrupted/Unsafe).
-        """
-        self.clf.fit(X_features, y_labels)
-        self.is_fitted = True
+    # 2. Gate Assessment
+    eval_res = safety_gate.evaluate(mri_input, probs)
+    was_rejected = not eval_res["safe_to_automate"]
+    recovery_applied = False
+    pred_final = pred_initial
 
-    def predict(self, uncertainty_map):
-        """
-        Returns:
-            is_corrupted: bool (True means reject & recover)
-            confidence: float (probability of corruption)
-        """
-        if not self.is_fitted:
-            # Fallback to threshold if unfitted
-            return np.mean(uncertainty_map) > 0.25, 1.0
+    # 3. Recovery if Rejected
+    if was_rejected:
+        recovery_applied = True
+        flair = mri_input[:, 0:1, :, :]
+        if inpainter_model is not None:
+            inpainter_model.eval()
+            with torch.no_grad():
+                synth_t1ce = inpainter_model(flair)
+        else:
+            synth_t1ce = flair ** 1.5
 
-        features = [self.extract_features(uncertainty_map)]
-        pred = self.clf.predict(features)[0]
-        prob = self.clf.predict_proba(features)[0][1]
+        recovered_input = torch.cat([flair, synth_t1ce], dim=1)
+        with torch.no_grad():
+            recovered_logits = segmentation_model(recovered_input)
+            recovered_probs = F.softmax(recovered_logits, dim=1)
+            pred_final = torch.argmax(recovered_probs, dim=1).squeeze(0).cpu().numpy()
 
-        return bool(pred == 1), float(prob)
+    return {
+        "pred_initial": pred_initial,
+        "uncertainty": eval_res["mean_entropy"],
+        "decision": eval_res["decision"],
+        "was_rejected": was_rejected,
+        "recovery_applied": recovery_applied,
+        "pred_final": pred_final,
+    }

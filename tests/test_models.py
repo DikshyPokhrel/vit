@@ -1,11 +1,11 @@
 """
-PyTorch-compatible Unit Tests for FailSafeAI Model Architectures
+Unit Tests for FailSafeAI Model Architectures
 """
 
 import numpy as np
 import pytest
 import torch
-from src.models.torch_unet import UNet2D, EvidentialUNet2D, TinyInpainter2D
+from src.models.unet import UNet2D, EvidentialUNet2D, TinyInpainter2D
 
 
 def test_standard_unet_shapes():

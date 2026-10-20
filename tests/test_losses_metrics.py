@@ -4,7 +4,7 @@ Unit Tests for Losses and Clinical Metrics (Dice & HD95)
 
 import numpy as np
 import torch
-from src.losses.torch_losses import fast_dice_np, correct_hd95, get_brats_clinical_metrics, DiceLoss, CombinedLoss
+from src.losses.losses import fast_dice_np, correct_hd95, get_brats_clinical_metrics, DiceLoss, CombinedLoss
 
 
 def test_dice_identical_masks():

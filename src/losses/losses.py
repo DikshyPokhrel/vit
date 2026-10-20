@@ -1,133 +1,120 @@
 """
-Loss Functions for FailSafeAI Brain Tumor Segmentation:
-- Strictly Weighted Dice Loss
-- Focal Loss with Foreground Prioritization
-- Combined Dice-Focal Loss
-- Class-Specific Asymmetric Tversky Loss (for precision/recall calibration)
-- Evidential Deep Learning (EDL) Loss with Dirichlet KL Divergence
+PyTorch Loss Functions and Metrics for FailSafeAI Brain Tumor Segmentation:
+- Multi-Class Dice Loss
+- Combined CrossEntropy + Dice Loss
+- Class-Weighted Tversky Loss
+- NumPy/SciPy fast_dice and exact 95th Percentile Hausdorff Distance (HD95)
 """
 
-import tensorflow as tf
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from scipy.spatial.distance import cdist
 
-# Standard weights to counteract the severe class imbalance:
-# Background: 1.0, Necrotic/Core: 200.0, Edema: 50.0, Enhancing: 400.0
-CLASS_WEIGHTS_RAW = tf.constant([1.0, 200.0, 50.0, 400.0], dtype=tf.float32)
-NORMALIZED_WEIGHTS = CLASS_WEIGHTS_RAW / tf.reduce_sum(CLASS_WEIGHTS_RAW)
+
+class DiceLoss(nn.Module):
+    def __init__(self, smooth=1e-6, include_background=False):
+        super().__init__()
+        self.smooth = smooth
+        self.include_background = include_background
+
+    def forward(self, logits, target_mask):
+        """
+        logits: (B, C, H, W) raw model outputs
+        target_mask: (B, C, H, W) one-hot ground truth
+        """
+        probs = F.softmax(logits, dim=1)
+        if not self.include_background:
+            probs = probs[:, 1:]
+            target_mask = target_mask[:, 1:]
+
+        dims = (0, 2, 3)
+        intersection = torch.sum(probs * target_mask, dim=dims)
+        cardinality = torch.sum(probs + target_mask, dim=dims)
+
+        dice = (2.0 * intersection + self.smooth) / (cardinality + self.smooth)
+        return 1.0 - torch.mean(dice)
 
 
-def strict_weighted_dice_loss(y_true, y_pred, smooth=1e-6):
+class CombinedLoss(nn.Module):
     """
-    Computes per-class Dice loss multiplied by normalized class weights.
-    Avoids gradient explosion while guaranteeing minority tumor representation.
+    Combined Cross-Entropy + Dice Loss with background class weighting.
     """
-    y_true_f = tf.cast(y_true, tf.float32)
-    y_pred_f = tf.cast(y_pred, tf.float32)
+    def __init__(self, weight=None, dice_weight=0.5, ce_weight=0.5):
+        super().__init__()
+        self.dice_weight = dice_weight
+        self.ce_weight = ce_weight
+        self.ce = nn.CrossEntropyLoss(weight=weight)
+        self.dice = DiceLoss(include_background=False)
 
-    # Calculate Intersection & Union per class across batch and spatial dimensions
-    intersection = tf.reduce_sum(y_true_f * y_pred_f, axis=[0, 1, 2])
-    union = tf.reduce_sum(y_true_f, axis=[0, 1, 2]) + tf.reduce_sum(y_pred_f, axis=[0, 1, 2])
-
-    dice_per_class = (2.0 * intersection + smooth) / (union + smooth)
-    loss_per_class = 1.0 - dice_per_class
-
-    return tf.reduce_sum(loss_per_class * NORMALIZED_WEIGHTS)
+    def forward(self, logits, target_idx, target_onehot):
+        ce_loss = self.ce(logits, target_idx)
+        dice_loss = self.dice(logits, target_onehot)
+        return self.ce_weight * ce_loss + self.dice_weight * dice_loss
 
 
-def focal_loss(y_true, y_pred, alpha=0.75, gamma=2.0, epsilon=1e-8):
+def fast_dice_np(y_true, y_pred, smooth=1e-6):
     """
-    Multi-class Focal Loss.
-    gamma=2.0 focuses on hard edge pixels.
-    alpha=0.75 prioritizes foreground tumor pixels over healthy brain.
+    Binary or multi-class Dice score calculation in NumPy.
     """
-    y_true_f = tf.cast(y_true, tf.float32)
-    y_pred_f = tf.clip_by_value(tf.cast(y_pred, tf.float32), epsilon, 1.0 - epsilon)
-
-    ce = -y_true_f * tf.math.log(y_pred_f)
-    p_t = tf.reduce_sum(y_true_f * y_pred_f, axis=-1, keepdims=True)
-    focal_weight = tf.pow(1.0 - p_t, gamma)
-
-    alpha_weight_map = (
-        y_true_f[:, :, :, 0:1] * (1.0 - alpha)
-        + tf.reduce_sum(y_true_f[:, :, :, 1:], axis=-1, keepdims=True) * alpha
-    )
-
-    loss = alpha_weight_map * focal_weight * ce
-    return tf.reduce_mean(tf.reduce_sum(loss, axis=-1))
+    y_true_b = (y_true > 0).astype(bool)
+    y_pred_b = (y_pred > 0).astype(bool)
+    intersection = np.logical_and(y_true_b, y_pred_b).sum()
+    total = y_true_b.sum() + y_pred_b.sum()
+    if total == 0:
+        return 1.0
+    return float((2.0 * intersection + smooth) / (total + smooth))
 
 
-def strict_combined_loss(y_true, y_pred, lambda_dice=0.5, lambda_focal=0.5):
+def correct_hd95(u, v, percentile=95):
     """
-    Production-ready combined loss: 0.5 * Dice Loss + 0.5 * Focal Loss.
+    Genuine 95th Percentile Hausdorff Distance (HD95).
+    Corrects BUG-003 where max(directed_hausdorff) was computed instead of 95th percentile.
     """
-    dice_l = strict_weighted_dice_loss(y_true, y_pred)
-    focal_l = focal_loss(y_true, y_pred, alpha=0.75, gamma=2.0)
-    return lambda_dice * dice_l + lambda_focal * focal_l
+    u_pts = np.argwhere(u > 0)
+    v_pts = np.argwhere(v > 0)
+
+    if len(u_pts) == 0 and len(v_pts) == 0:
+        return 0.0
+    if len(u_pts) == 0 or len(v_pts) == 0:
+        return 50.0  # Penalty for missing or false-positive tumor
+
+    dist_matrix = cdist(u_pts.astype(float), v_pts.astype(float))
+    dist_u_to_v = np.min(dist_matrix, axis=1)
+    dist_v_to_u = np.min(dist_matrix, axis=0)
+    all_distances = np.concatenate([dist_u_to_v, dist_v_to_u])
+    return float(np.percentile(all_distances, percentile))
 
 
-def class_specific_tversky_loss(y_true, y_pred, smooth=1e-6):
+def get_brats_clinical_metrics(gt_4class, pred_4class):
     """
-    Class-specific Tversky Loss.
-    Allows custom trade-offs between False Positives (Alpha) and False Negatives (Beta).
-    Classes: [Background, NCR/NET, Edema, Enhancing]
-    - Edema (Index 2): Alpha=0.8 penalizes False Positives (boosts Precision)
-    - NCR/NET (Index 1): Beta=0.8 penalizes False Negatives (boosts Recall)
+    Computes clinical BraTS challenge evaluation regions:
+    Class 0: Background
+    Class 1: Edema
+    Class 2: Necrotic Core
+    Class 3: Enhancing Tumor
+    
+    Composite Regions:
+    - Whole Tumor (WT): Classes 1, 2, 3
+    - Tumor Core (TC): Classes 2, 3
+    - Enhancing Tumor (ET): Class 3
     """
-    alpha_tensor = tf.constant([0.5, 0.2, 0.8, 0.5], dtype=tf.float32)
-    beta_tensor = tf.constant([0.5, 0.8, 0.2, 0.5], dtype=tf.float32)
+    gt_wt = (gt_4class >= 1)
+    pred_wt = (pred_4class >= 1)
 
-    y_true_f = tf.cast(y_true, tf.float32)
-    y_pred_f = tf.cast(y_pred, tf.float32)
+    gt_tc = (gt_4class == 2) | (gt_4class == 3)
+    pred_tc = (pred_4class == 2) | (pred_4class == 3)
 
-    tp = tf.reduce_sum(y_true_f * y_pred_f, axis=[0, 1, 2])
-    fp = tf.reduce_sum((1.0 - y_true_f) * y_pred_f, axis=[0, 1, 2])
-    fn = tf.reduce_sum(y_true_f * (1.0 - y_pred_f), axis=[0, 1, 2])
+    gt_et = (gt_4class == 3)
+    pred_et = (pred_4class == 3)
 
-    tversky = (tp + smooth) / (tp + alpha_tensor * fp + beta_tensor * fn + smooth)
-    loss_per_class = 1.0 - tversky
-
-    return tf.reduce_sum(loss_per_class * NORMALIZED_WEIGHTS)
-
-
-def kl_divergence_dirichlet(alpha, num_classes=4):
-    """
-    Kullback-Leibler divergence between predicted Dirichlet and uniform Dirichlet distribution.
-    Used as an evidential regularizer to penalize counter-evidence on non-ground-truth classes.
-    """
-    ones = tf.ones([1, 1, 1, num_classes], dtype=tf.float32)
-    sum_alpha = tf.reduce_sum(alpha, axis=-1, keepdims=True)
-
-    first_term = (
-        tf.math.lgamma(sum_alpha)
-        - tf.math.lgamma(tf.cast(num_classes, tf.float32))
-        - tf.reduce_sum(tf.math.lgamma(alpha), axis=-1, keepdims=True)
-    )
-    second_term = tf.reduce_sum(
-        (alpha - ones) * (tf.math.digamma(alpha) - tf.math.digamma(sum_alpha)),
-        axis=-1,
-        keepdims=True,
-    )
-    return first_term + second_term
-
-
-def evidential_loss(y_true, y_pred, num_classes=4, annealing_coeff=0.1):
-    """
-    Evidential Deep Learning loss for Dirichlet networks (Sensoy et al., 2018).
-    y_pred is expected to be strictly positive Dirichlet evidence (from softplus).
-    """
-    y_true_f = tf.cast(y_true, tf.float32)
-    alpha = y_pred + 1.0
-    s = tf.reduce_sum(alpha, axis=-1, keepdims=True)
-
-    prob = alpha / s
-    error = tf.square(y_true_f - prob)
-    variance = prob * (1.0 - prob) / (s + 1.0)
-
-    weights_reshaped = tf.reshape(NORMALIZED_WEIGHTS, [1, 1, 1, num_classes])
-    weighted_error = tf.reduce_sum(weights_reshaped * error, axis=-1, keepdims=True)
-    weighted_variance = tf.reduce_sum(weights_reshaped * variance, axis=-1, keepdims=True)
-    sse_loss = weighted_error + weighted_variance
-
-    kl_alpha = y_true_f + (1.0 - y_true_f) * alpha
-    kl_loss = kl_divergence_dirichlet(kl_alpha, num_classes)
-
-    return tf.reduce_mean(sse_loss + annealing_coeff * kl_loss)
+    metrics = {
+        "WT_Dice": fast_dice_np(gt_wt, pred_wt),
+        "WT_HD95": correct_hd95(gt_wt, pred_wt, percentile=95),
+        "TC_Dice": fast_dice_np(gt_tc, pred_tc),
+        "TC_HD95": correct_hd95(gt_tc, pred_tc, percentile=95),
+        "ET_Dice": fast_dice_np(gt_et, pred_et),
+        "ET_HD95": correct_hd95(gt_et, pred_et, percentile=95),
+    }
+    return metrics

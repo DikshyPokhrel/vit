@@ -1,101 +1,201 @@
 """
-Data Handling and PyDataset Generators for BraTS Multi-Modal MRI:
-- Slice extraction from 3D NIfTI volumes
-- Fixed per-sample normalization (Fix for BUG-009)
-- Fixed nearest-neighbor categorical mask resizing (Fix for BUG-010)
-- On-the-fly modality dropout for inherent robustness training
+FailSafeAI - PyTorch Dataset and DataLoader for BraTS HDF5 Slices.
+Features:
+- Zero data leakage: strict subject/volume-level splitting.
+- Support for 4 modalities (FLAIR, T1, T1ce, T2) or 2 modalities (FLAIR, T1ce).
+- Mask formulation:
+    * Returns raw 3-channel mutually exclusive mask: [Edema(0), NecroticCore(1), EnhancingTumor(2)]
+    * Background (channel 0 in 4-class representation) is inferred as 1 - any(tumor)
+    * Computes standard BraTS composite challenge regions:
+        - WT (Whole Tumor) = Edema + Core + Enhancing (channels 0 + 1 + 2)
+        - TC (Tumor Core)  = Core + Enhancing (channels 1 + 2)
+        - ET (Enhancing)   = Enhancing (channel 2)
+- Fast on-the-fly HDF5 reading.
+- Tumor-slice filtering option for fast, high-density training.
 """
 
 import os
+import h5py
 import cv2
 import numpy as np
-import tensorflow as tf
-import keras
+import pandas as pd
+import torch
+from torch.utils.data import Dataset, DataLoader
 
 
-class BraTSDataGenerator(keras.utils.Sequence):
-    """
-    Keras Sequence generator for 2D slices extracted from BraTS NIfTI volumes.
-    """
+class BraTSH5Dataset(Dataset):
     def __init__(
         self,
-        list_IDs,
-        dim=(128, 128),
-        batch_size=16,
-        n_channels=2,
-        shuffle=True,
-        path_to_data="/kaggle/input/brats20-dataset-training-validation/BraTS2020_TrainingData/MICCAI_BraTS2020_TrainingData",
+        data_dir,
+        metadata_df,
+        volume_ids=None,
+        tumor_only=True,
+        modality_indices=(0, 2),  # Default: 0 (FLAIR), 2 (T1ce)
+        target_size=(128, 128),
+        transform=None,
         modality_dropout_prob=0.0,
-        volume_start_at=22,
     ):
-        self.list_IDs = list_IDs
-        self.dim = dim
-        self.batch_size = batch_size
-        self.n_channels = n_channels
-        self.shuffle = shuffle
-        self.path_to_data = path_to_data
+        self.data_dir = data_dir
+        self.modality_indices = tuple(modality_indices)
+        self.target_size = target_size
+        self.transform = transform
         self.modality_dropout_prob = modality_dropout_prob
-        self.volume_start_at = volume_start_at
-        self.indexes = np.arange(len(self.list_IDs))
-        self.on_epoch_end()
+
+        df = metadata_df.copy()
+        if volume_ids is not None:
+            df = df[df["volume"].isin(volume_ids)]
+
+        if tumor_only:
+            has_tumor = (
+                (df["label0_pxl_cnt"] > 0)
+                | (df["label1_pxl_cnt"] > 0)
+                | (df["label2_pxl_cnt"] > 0)
+            )
+            df = df[has_tumor]
+
+        self.records = df.reset_index(drop=True)
 
     def __len__(self):
-        return int(np.floor(len(self.list_IDs) / self.batch_size))
+        return len(self.records)
 
-    def __getitem__(self, index):
-        indexes = self.indexes[index * self.batch_size : (index + 1) * self.batch_size]
-        batch_slice_ids = [self.list_IDs[k] for k in indexes]
-        X, Y = self._generate_data(batch_slice_ids)
-        return X, Y
+    def __getitem__(self, idx):
+        row = self.records.iloc[idx]
+        vol_id = int(row["volume"])
+        slice_idx = int(row["slice"])
+        filename = f"volume_{vol_id}_slice_{slice_idx}.h5"
+        filepath = os.path.join(self.data_dir, filename)
 
-    def on_epoch_end(self):
-        self.indexes = np.arange(len(self.list_IDs))
-        if self.shuffle:
-            np.random.shuffle(self.indexes)
+        with h5py.File(filepath, "r") as f:
+            img = f["image"][()]  # (240, 240, 4) float64
+            mask = f["mask"][()]  # (240, 240, 3) uint8
 
-    def _generate_data(self, batch_slice_ids):
-        import nibabel as nib
+        # Select modalities
+        img = img[:, :, self.modality_indices].astype(np.float32)  # (240, 240, C)
+        mask = mask.astype(np.float32)  # (240, 240, 3)
 
-        X = np.zeros((self.batch_size, *self.dim, self.n_channels), dtype=np.float32)
-        y_temp = np.zeros((self.batch_size, 240, 240), dtype=np.uint8)
+        # Resize if target_size != (240, 240)
+        if self.target_size != (240, 240):
+            img_resized = cv2.resize(
+                img, self.target_size, interpolation=cv2.INTER_LINEAR
+            )
+            if img_resized.ndim == 2:
+                img_resized = img_resized[:, :, np.newaxis]
+            img = img_resized
 
-        for c, (patient_id, slice_idx) in enumerate(batch_slice_ids):
-            case_path = os.path.join(self.path_to_data, patient_id)
+            mask_resized = cv2.resize(
+                mask, self.target_size, interpolation=cv2.INTER_NEAREST
+            )
+            if mask_resized.ndim == 2:
+                mask_resized = mask_resized[:, :, np.newaxis]
+            mask = mask_resized
 
-            flair_file = os.path.join(case_path, f"{patient_id}_flair.nii")
-            ce_file = os.path.join(case_path, f"{patient_id}_t1ce.nii")
-            seg_file = os.path.join(case_path, f"{patient_id}_seg.nii")
+        # Per-channel min-max normalization per slice to [0, 1] range
+        for c in range(img.shape[-1]):
+            c_min = img[..., c].min()
+            c_max = img[..., c].max()
+            if c_max > c_min:
+                img[..., c] = (img[..., c] - c_min) / (c_max - c_min)
+            else:
+                img[..., c] = 0.0
 
-            flair = nib.load(flair_file).get_fdata()
-            ce = nib.load(ce_file).get_fdata()
-            seg = nib.load(seg_file).get_fdata()
-
-            s = slice_idx + self.volume_start_at
-            X[c, :, :, 0] = cv2.resize(flair[:, :, s], self.dim)
-            X[c, :, :, 1] = cv2.resize(ce[:, :, s], self.dim)
-            y_temp[c] = seg[:, :, s].astype(np.uint8)
-
-        # FIX BUG-009: Per-sample, per-channel normalization (avoids outlier suppression)
-        for i in range(self.batch_size):
-            for ch in range(self.n_channels):
-                ch_max = np.max(X[i, :, :, ch])
-                if ch_max > 0:
-                    X[i, :, :, ch] = X[i, :, :, ch] / ch_max
-
-        # Modality dropout for inherent robustness training
+        # Modality dropout for robustness training
         if self.modality_dropout_prob > 0.0:
-            for i in range(self.batch_size):
-                if np.random.rand() < self.modality_dropout_prob:
-                    ch_drop = np.random.choice([0, 1])
-                    X[i, :, :, ch_drop] = 0.0
+            if np.random.rand() < self.modality_dropout_prob:
+                drop_ch = np.random.choice(img.shape[-1])
+                img[..., drop_ch] = 0.0
 
-        # Remap original BraTS Enhancing Tumor label 4 -> 3
-        y_temp[y_temp == 4] = 3
+        if self.transform is not None:
+            img, mask = self.transform(img, mask)
 
-        # FIX BUG-010: Nearest-neighbor categorical mask resizing to prevent fractional labels
-        Y = np.zeros((self.batch_size, *self.dim, 4), dtype=np.float32)
-        for i in range(self.batch_size):
-            mask_resized = cv2.resize(y_temp[i], self.dim, interpolation=cv2.INTER_NEAREST)
-            Y[i] = np.eye(4, dtype=np.float32)[mask_resized]
+        img_t = torch.from_numpy(img).permute(2, 0, 1).float()
+        
+        # 4-class categorical mask: [Background(0), Edema(1), NecroticCore(2), EnhancingTumor(3)]
+        edema = mask[..., 0]
+        core = mask[..., 1]
+        enhancing = mask[..., 2]
+        background = (1.0 - np.clip(edema + core + enhancing, 0.0, 1.0)).astype(np.float32)
 
-        return X, Y
+        four_class_mask = np.stack([background, edema, core, enhancing], axis=0)  # (4, H, W)
+        mask_t = torch.from_numpy(four_class_mask).float()
+        target_idx = torch.argmax(mask_t, dim=0).long()
+
+        return img_t, target_idx, mask_t
+
+
+def get_patient_split_loaders(
+    data_dir,
+    metadata_path,
+    train_ratio=0.70,
+    val_ratio=0.15,
+    seed=42,
+    batch_size=16,
+    tumor_only=True,
+    modality_indices=(0, 2),
+    target_size=(128, 128),
+    modality_dropout_prob=0.0,
+    num_workers=0,
+):
+    """
+    Creates patient-stratified DataLoaders with zero data leakage.
+    """
+    df = pd.read_csv(metadata_path)
+    volumes = np.sort(df["volume"].unique())
+    np.random.seed(seed)
+    np.random.shuffle(volumes)
+
+    n_total = len(volumes)
+    n_train = int(n_total * train_ratio)
+    n_val = int(n_total * val_ratio)
+
+    train_vols = set(volumes[:n_train])
+    val_vols = set(volumes[n_train : n_train + n_val])
+    test_vols = set(volumes[n_train + n_val :])
+
+    train_ds = BraTSH5Dataset(
+        data_dir,
+        df,
+        volume_ids=train_vols,
+        tumor_only=tumor_only,
+        modality_indices=modality_indices,
+        target_size=target_size,
+        modality_dropout_prob=modality_dropout_prob,
+    )
+    val_ds = BraTSH5Dataset(
+        data_dir,
+        df,
+        volume_ids=val_vols,
+        tumor_only=tumor_only,
+        modality_indices=modality_indices,
+        target_size=target_size,
+        modality_dropout_prob=0.0,
+    )
+    test_ds = BraTSH5Dataset(
+        data_dir,
+        df,
+        volume_ids=test_vols,
+        tumor_only=tumor_only,
+        modality_indices=modality_indices,
+        target_size=target_size,
+        modality_dropout_prob=0.0,
+    )
+
+    train_loader = DataLoader(
+        train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers
+    )
+    val_loader = DataLoader(
+        val_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers
+    )
+    test_loader = DataLoader(
+        test_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers
+    )
+
+    splits_info = {
+        "train_volumes": list(train_vols),
+        "val_volumes": list(val_vols),
+        "test_volumes": list(test_vols),
+        "train_samples": len(train_ds),
+        "val_samples": len(val_ds),
+        "test_samples": len(test_ds),
+    }
+
+    return train_loader, val_loader, test_loader, splits_info

@@ -1,158 +1,143 @@
 """
-U-Net Architectures for FailSafeAI Brain Tumor Segmentation:
-1. Standard U-Net (Softmax output for probability distribution)
-2. Evidential U-Net (Softplus output for Dirichlet evidence)
-3. Tiny Inpainter U-Net (FLAIR -> T1ce modality synthesis)
+U-Net Architectures for FailSafeAI (PyTorch Native):
+1. UNet2D: Standard 4-level U-Net for multi-class brain tumor segmentation.
+2. EvidentialUNet2D: Evidential Deep Learning (EDL) model outputting Dirichlet parameters.
+3. TinyInpainter2D: Lightweight conditional U-Net to reconstruct missing T1ce from FLAIR.
 """
 
-import tensorflow as tf
-from tensorflow.keras.layers import (
-    Input,
-    Conv2D,
-    MaxPooling2D,
-    UpSampling2D,
-    Dropout,
-    concatenate,
-    Lambda,
-)
-from tensorflow.keras.models import Model
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
 
 
-def build_unet(
-    input_shape=(128, 128, 2),
-    num_classes=4,
-    dropout_rate=0.2,
-    kernel_initializer="he_normal",
-):
+class DoubleConv(nn.Module):
+    def __init__(self, in_channels, out_channels):
+        super().__init__()
+        self.conv = nn.Sequential(
+            nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(out_channels),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(out_channels),
+            nn.ReLU(inplace=True),
+        )
+
+    def forward(self, x):
+        return self.conv(x)
+
+
+class UNet2D(nn.Module):
     """
-    Standard 4-level U-Net architecture with skip connections.
-    
-    Args:
-        input_shape: tuple, (H, W, C), default (128, 128, 2) [FLAIR, T1ce]
-        num_classes: int, number of segmentation targets (default 4)
-        dropout_rate: float, dropout at bottleneck
-        kernel_initializer: str, convolution weight initialization
-        
-    Returns:
-        tf.keras.Model with Softmax output activation
+    Standard U-Net architecture for multi-class brain tumor segmentation.
+    Default: in_channels=2 (FLAIR, T1ce), num_classes=4 (Background, Edema, Core, Enhancing)
     """
-    inputs = Input(shape=input_shape, name="mri_input")
+    def __init__(self, in_channels=2, num_classes=4, dropout_rate=0.2):
+        super().__init__()
+        self.in_channels = in_channels
+        self.num_classes = num_classes
 
-    # Encoder Level 1
-    c1 = Conv2D(32, 3, activation="relu", padding="same", kernel_initializer=kernel_initializer)(inputs)
-    c1 = Conv2D(32, 3, activation="relu", padding="same", kernel_initializer=kernel_initializer)(c1)
-    p1 = MaxPooling2D(pool_size=(2, 2))(c1)
+        # Encoder
+        self.inc = DoubleConv(in_channels, 32)
+        self.down1 = nn.Sequential(nn.MaxPool2d(2), DoubleConv(32, 64))
+        self.down2 = nn.Sequential(nn.MaxPool2d(2), DoubleConv(64, 128))
+        self.down3 = nn.Sequential(nn.MaxPool2d(2), DoubleConv(128, 256))
+        self.down4 = nn.Sequential(nn.MaxPool2d(2), DoubleConv(256, 512))
+        self.drop = nn.Dropout2d(p=dropout_rate)
 
-    # Encoder Level 2
-    c2 = Conv2D(64, 3, activation="relu", padding="same", kernel_initializer=kernel_initializer)(p1)
-    c2 = Conv2D(64, 3, activation="relu", padding="same", kernel_initializer=kernel_initializer)(c2)
-    p2 = MaxPooling2D(pool_size=(2, 2))(c2)
+        # Decoder
+        self.up1 = nn.ConvTranspose2d(512, 256, kernel_size=2, stride=2)
+        self.conv_up1 = DoubleConv(512, 256)
 
-    # Encoder Level 3
-    c3 = Conv2D(128, 3, activation="relu", padding="same", kernel_initializer=kernel_initializer)(p2)
-    c3 = Conv2D(128, 3, activation="relu", padding="same", kernel_initializer=kernel_initializer)(c3)
-    p3 = MaxPooling2D(pool_size=(2, 2))(c3)
+        self.up2 = nn.ConvTranspose2d(256, 128, kernel_size=2, stride=2)
+        self.conv_up2 = DoubleConv(256, 128)
 
-    # Encoder Level 4
-    c4 = Conv2D(256, 3, activation="relu", padding="same", kernel_initializer=kernel_initializer)(p3)
-    c4 = Conv2D(256, 3, activation="relu", padding="same", kernel_initializer=kernel_initializer)(c4)
-    p4 = MaxPooling2D(pool_size=(2, 2))(c4)
+        self.up3 = nn.ConvTranspose2d(128, 64, kernel_size=2, stride=2)
+        self.conv_up3 = DoubleConv(128, 64)
 
-    # Bottleneck
-    b = Conv2D(512, 3, activation="relu", padding="same", kernel_initializer=kernel_initializer)(p4)
-    b = Conv2D(512, 3, activation="relu", padding="same", kernel_initializer=kernel_initializer)(b)
-    drop_b = Dropout(dropout_rate, name="mc_dropout_bottleneck")(b)
+        self.up4 = nn.ConvTranspose2d(64, 32, kernel_size=2, stride=2)
+        self.conv_up4 = DoubleConv(64, 32)
 
-    # Decoder Level 4
-    u4 = Conv2D(256, 2, activation="relu", padding="same", kernel_initializer=kernel_initializer)(
-        UpSampling2D(size=(2, 2))(drop_b)
-    )
-    m4 = concatenate([c4, u4], axis=3)
-    d4 = Conv2D(256, 3, activation="relu", padding="same", kernel_initializer=kernel_initializer)(m4)
-    d4 = Conv2D(256, 3, activation="relu", padding="same", kernel_initializer=kernel_initializer)(d4)
+        self.outc = nn.Conv2d(32, num_classes, kernel_size=1)
 
-    # Decoder Level 3
-    u3 = Conv2D(128, 2, activation="relu", padding="same", kernel_initializer=kernel_initializer)(
-        UpSampling2D(size=(2, 2))(d4)
-    )
-    m3 = concatenate([c3, u3], axis=3)
-    d3 = Conv2D(128, 3, activation="relu", padding="same", kernel_initializer=kernel_initializer)(m3)
-    d3 = Conv2D(128, 3, activation="relu", padding="same", kernel_initializer=kernel_initializer)(d3)
+    def forward(self, x):
+        x1 = self.inc(x)
+        x2 = self.down1(x1)
+        x3 = self.down2(x2)
+        x4 = self.down3(x3)
+        x5 = self.down4(x4)
+        x5 = self.drop(x5)
 
-    # Decoder Level 2
-    u2 = Conv2D(64, 2, activation="relu", padding="same", kernel_initializer=kernel_initializer)(
-        UpSampling2D(size=(2, 2))(d3)
-    )
-    m2 = concatenate([c2, u2], axis=3)
-    d2 = Conv2D(64, 3, activation="relu", padding="same", kernel_initializer=kernel_initializer)(m2)
-    d2 = Conv2D(64, 3, activation="relu", padding="same", kernel_initializer=kernel_initializer)(d2)
+        x = self.up1(x5)
+        x = torch.cat([x4, x], dim=1)
+        x = self.conv_up1(x)
 
-    # Decoder Level 1
-    u1 = Conv2D(32, 2, activation="relu", padding="same", kernel_initializer=kernel_initializer)(
-        UpSampling2D(size=(2, 2))(d2)
-    )
-    m1 = concatenate([c1, u1], axis=3)
-    d1 = Conv2D(32, 3, activation="relu", padding="same", kernel_initializer=kernel_initializer)(m1)
-    d1 = Conv2D(32, 3, activation="relu", padding="same", kernel_initializer=kernel_initializer)(d1)
+        x = self.up2(x)
+        x = torch.cat([x3, x], dim=1)
+        x = self.conv_up2(x)
 
-    # Classification Layer (Softmax probabilities)
-    outputs = Conv2D(num_classes, (1, 1), activation="softmax", name="segmentation_softmax")(d1)
+        x = self.up3(x)
+        x = torch.cat([x2, x], dim=1)
+        x = self.conv_up3(x)
 
-    return Model(inputs=inputs, outputs=outputs, name="Standard_UNet")
+        x = self.up4(x)
+        x = torch.cat([x1, x], dim=1)
+        x = self.conv_up4(x)
+
+        logits = self.outc(x)
+        return logits
 
 
-def build_evidential_unet(
-    input_shape=(128, 128, 2),
-    num_classes=4,
-    dropout_rate=0.2,
-    kernel_initializer="he_normal",
-):
+class EvidentialUNet2D(nn.Module):
     """
-    Evidential Deep Learning (EDL) U-Net architecture.
-    Outputs non-negative Dirichlet evidence via softplus activation + epsilon.
+    Evidential U-Net: Outputs strictly positive Dirichlet evidence parameter per class
+    using Softplus activation.
+    Evidence e_k >= 0. Dirichlet parameters alpha_k = e_k + 1.
     """
-    base_model = build_unet(
-        input_shape=input_shape,
-        num_classes=num_classes,
-        dropout_rate=dropout_rate,
-        kernel_initializer=kernel_initializer,
-    )
-    
-    # Replace the softmax output layer with softplus + epsilon
-    penultimate = base_model.layers[-2].output
-    evidence = Conv2D(num_classes, (1, 1), activation="softplus", name="evidence_softplus")(penultimate)
-    output_layer = Lambda(lambda x: x + 1e-6, name="evidence_stabilized")(evidence)
+    def __init__(self, in_channels=2, num_classes=4, dropout_rate=0.2):
+        super().__init__()
+        self.unet = UNet2D(in_channels=in_channels, num_classes=num_classes, dropout_rate=dropout_rate)
 
-    return Model(inputs=base_model.input, outputs=output_layer, name="Evidential_UNet")
+    def forward(self, x):
+        logits = self.unet(x)
+        evidence = F.softplus(logits) + 1e-6
+        return evidence
 
 
-def build_tiny_inpainter(input_shape=(128, 128, 1)):
+class TinyInpainter2D(nn.Module):
     """
     Lightweight 2-level U-Net to synthesize missing T1ce channel from FLAIR.
-    Input: (H, W, 1) [FLAIR]
-    Output: (H, W, 1) [Synthesized T1ce] in [0, 1] range via Sigmoid
+    Input: (B, 1, H, W) [FLAIR]
+    Output: (B, 1, H, W) [Reconstructed T1ce] bounded in [0, 1] via Sigmoid.
     """
-    inputs = Input(shape=input_shape, name="flair_single_channel")
+    def __init__(self, in_channels=1, out_channels=1):
+        super().__init__()
+        self.inc = DoubleConv(in_channels, 16)
+        self.down1 = nn.Sequential(nn.MaxPool2d(2), DoubleConv(16, 32))
+        self.down2 = nn.Sequential(nn.MaxPool2d(2), DoubleConv(32, 64))
 
-    # Encoder
-    c1 = Conv2D(16, 3, activation="relu", padding="same")(inputs)
-    p1 = MaxPooling2D()(c1)
-    c2 = Conv2D(32, 3, activation="relu", padding="same")(p1)
-    p2 = MaxPooling2D()(c2)
+        self.up1 = nn.ConvTranspose2d(64, 32, kernel_size=2, stride=2)
+        self.conv1 = DoubleConv(64, 32)
 
-    # Bottleneck
-    b = Conv2D(64, 3, activation="relu", padding="same")(p2)
+        self.up2 = nn.ConvTranspose2d(32, 16, kernel_size=2, stride=2)
+        self.conv2 = DoubleConv(32, 16)
 
-    # Decoder
-    u1 = UpSampling2D()(b)
-    m1 = concatenate([c2, u1])
-    c3 = Conv2D(32, 3, activation="relu", padding="same")(m1)
+        self.outc = nn.Sequential(
+            nn.Conv2d(16, out_channels, kernel_size=1),
+            nn.Sigmoid()
+        )
 
-    u2 = UpSampling2D()(c3)
-    m2 = concatenate([c1, u2])
-    c4 = Conv2D(16, 3, activation="relu", padding="same")(m2)
+    def forward(self, x):
+        x1 = self.inc(x)
+        x2 = self.down1(x1)
+        x3 = self.down2(x2)
 
-    # Target intensity output (0.0 to 1.0)
-    outputs = Conv2D(1, (1, 1), activation="sigmoid", name="synthesized_t1ce")(c4)
+        x = self.up1(x3)
+        x = torch.cat([x2, x], dim=1)
+        x = self.conv1(x)
 
-    return Model(inputs=inputs, outputs=outputs, name="Tiny_Modality_Inpainter")
+        x = self.up2(x)
+        x = torch.cat([x1, x], dim=1)
+        x = self.conv2(x)
+
+        out = self.outc(x)
+        return out

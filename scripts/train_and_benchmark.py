@@ -22,10 +22,10 @@ import matplotlib.pyplot as plt
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from src.data.h5_dataset import get_patient_split_loaders
-from src.models.torch_unet import UNet2D
-from src.losses.torch_losses import get_brats_clinical_metrics
-from src.pipeline.multi_signal_gate import MultiSignalClinicalSafetyGate
+from src.data.dataset import get_patient_split_loaders
+from src.models.unet import UNet2D
+from src.losses.losses import get_brats_clinical_metrics
+from src.pipeline.safety_gate import MultiSignalClinicalSafetyGate
 
 
 def main():

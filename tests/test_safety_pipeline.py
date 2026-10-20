@@ -4,8 +4,8 @@ Unit Tests for Multi-Signal Safety Gate and Pipeline
 
 import numpy as np
 import torch
-from src.pipeline.torch_uncertainty import compute_entropy_torch, compute_normalized_entropy_torch
-from src.pipeline.multi_signal_gate import MultiSignalClinicalSafetyGate
+from src.pipeline.uncertainty import compute_entropy_torch, compute_normalized_entropy_torch
+from src.pipeline.safety_gate import MultiSignalClinicalSafetyGate
 
 
 def test_predictive_entropy_bounds():

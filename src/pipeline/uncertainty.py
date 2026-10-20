@@ -1,64 +1,74 @@
 """
-Uncertainty Quantification for FailSafeAI:
-- Shannon Entropy for Softmax Models
-- Normalized Predictive Entropy
-- Monte Carlo (MC) Dropout for Epistemic Variance
-- Dirichlet Vacuity for Evidential Models
+PyTorch-compatible Uncertainty Quantification for FailSafeAI:
+- Shannon Entropy for Softmax probabilities
+- Normalized Predictive Entropy [0.0, 1.0]
+- Monte Carlo (MC) Dropout for Epistemic Model Variance
+- Dirichlet Vacuity for Evidential U-Net models
 """
 
 import numpy as np
-import tensorflow as tf
+import torch
+import torch.nn.functional as F
 
 
-def compute_entropy_uncertainty(pred_probs, epsilon=1e-7):
+def compute_entropy_torch(probs, epsilon=1e-7):
     """
-    Computes Shannon entropy across class probabilities.
-    Valid for standard softmax model outputs.
-    
+    Computes Shannon entropy across class dimension:
     H(p) = - sum_k p_k * log(p_k)
-    Range: [0.0, log(K)]. For K=4, max is ln(4) ≈ 1.386.
+    probs: (B, C, H, W)
+    Returns: (B, H, W) entropy map
     """
-    entropy = -np.sum(pred_probs * np.log(pred_probs + epsilon), axis=-1)
+    log_probs = torch.log(probs + epsilon)
+    entropy = -torch.sum(probs * log_probs, dim=1)
     return entropy
 
 
-def compute_normalized_entropy(pred_probs, num_classes=4, epsilon=1e-7):
+def compute_normalized_entropy_torch(probs, num_classes=4, epsilon=1e-7):
     """
-    Predictive entropy normalized to [0.0, 1.0].
-    0.0 = completely confident; 1.0 = maximum possible uncertainty.
+    Normalized entropy bounded in [0.0, 1.0].
     """
-    entropy = compute_entropy_uncertainty(pred_probs, epsilon=epsilon)
+    entropy = compute_entropy_torch(probs, epsilon=epsilon)
     max_entropy = np.log(num_classes)
     return entropy / max_entropy
 
 
-def get_mc_dropout_uncertainty(model, x, num_passes=5):
+def get_mc_dropout_uncertainty_torch(model, x, num_passes=5):
     """
-    Computes epistemic model uncertainty using Monte Carlo Dropout.
-    Forces training=True during inference to activate dropout layers.
-    
+    Computes epistemic model uncertainty via Monte Carlo Dropout forward passes.
+    Enables dropout during inference by setting module to train mode for drop layers.
+    x: (B, C, H, W)
     Returns:
-        mean_pred: np.ndarray, averaged probability map
-        epistemic_unc: np.ndarray, mean predictive variance across classes
+        mean_probs: (B, C, H, W) averaged softmax probability
+        epistemic_variance: (B, H, W) predictive variance across passes
     """
-    preds = [model(x, training=True) for _ in range(num_passes)]
-    preds = tf.stack(preds, axis=0)
+    model.eval()
+    for m in model.modules():
+        if isinstance(m, (torch.nn.Dropout, torch.nn.Dropout2d)):
+            m.train()
 
-    mean_pred = tf.reduce_mean(preds, axis=0).numpy()
-    variance = tf.math.reduce_variance(preds, axis=0)
-    epistemic_unc = tf.reduce_mean(variance, axis=-1).numpy()
+    preds = []
+    with torch.no_grad():
+        for _ in range(num_passes):
+            logits = model(x)
+            probs = F.softmax(logits, dim=1)
+            preds.append(probs)
 
-    return mean_pred, epistemic_unc
+    preds_t = torch.stack(preds, dim=0)  # (passes, B, C, H, W)
+    mean_probs = torch.mean(preds_t, dim=0)  # (B, C, H, W)
+    variance = torch.var(preds_t, dim=0)     # (B, C, H, W)
+    epistemic_variance = torch.mean(variance, dim=1)  # (B, H, W)
+
+    return mean_probs, epistemic_variance
 
 
-def calculate_evidential_vacuity(evidence, num_classes=4):
+def compute_evidential_vacuity_torch(evidence, num_classes=4):
     """
-    Calculates subjective logic vacuity (epistemic uncertainty) from Dirichlet evidence.
-    Valid ONLY for evidential models (softplus output + epsilon).
-    
-    u = K / S, where S = sum_k (evidence_k + 1)
+    Calculates Subjective Logic Dirichlet Vacuity:
+    u = K / S, where S = sum_k alpha_k and alpha_k = evidence_k + 1.
+    evidence: (B, C, H, W) non-negative tensor
+    Returns: (B, H, W)
     """
     alpha = evidence + 1.0
-    s = np.sum(alpha, axis=-1)
-    vacuity = num_classes / s
+    s = torch.sum(alpha, dim=1)  # (B, H, W)
+    vacuity = float(num_classes) / s
     return vacuity
