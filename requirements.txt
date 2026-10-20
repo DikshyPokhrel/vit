@@ -1,0 +1,41 @@
+# FailSafeAI — Python Requirements
+# Reconstructed from Cell 4 imports + KaggleHub usage
+# Run: pip install -r requirements.txt
+# Python >= 3.9 recommended (tested on 3.12 in Colab)
+
+# Core ML stack
+tensorflow>=2.13.0
+keras>=2.13.0
+
+# Medical imaging
+nibabel>=5.0.0
+nilearn>=0.10.0
+
+# Image processing
+opencv-python>=4.8.0
+scikit-image>=0.21.0
+Pillow>=10.0.0
+
+# Data / numerical
+numpy>=1.24.0
+pandas>=2.0.0
+scipy>=1.11.0
+
+# Visualization
+matplotlib>=3.7.0
+seaborn>=0.12.0
+
+# ML utilities
+scikit-learn>=1.3.0
+
+# Dataset access (Kaggle)
+kagglehub>=0.1.0
+
+# GIF generation (optional, fragile)
+# gif_your_nifti  # Install separately: pip install git+https://github.com/miykael/gif_your_nifti
+
+# Notes:
+# - GPU support requires CUDA 11.8+ and cuDNN 8.6+ (for TF 2.13)
+# - BraTS 2020 dataset requires a Kaggle account:
+#   kaggle datasets download awsaf49/brats20-dataset-training-validation
+# - Pre-trained weights: kagglehub.dataset_download('rastislav/model-x80-dcs65')
