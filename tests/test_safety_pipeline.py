@@ -1,48 +1,61 @@
 """
-Unit Tests for Safety Gate and Recovery Pipeline
+Unit Tests for Multi-Signal Safety Gate and Pipeline
 """
 
 import numpy as np
-from src.pipeline.uncertainty import compute_entropy_uncertainty, compute_normalized_entropy
-from src.pipeline.safety_gate import ThresholdSafetyGate
-from src.pipeline.recovery import heuristic_modality_synthesis
+import torch
+from src.pipeline.torch_uncertainty import compute_entropy_torch, compute_normalized_entropy_torch
+from src.pipeline.multi_signal_gate import MultiSignalClinicalSafetyGate
 
 
 def test_predictive_entropy_bounds():
     """Entropy must be 0 for one-hot and max ln(K) for uniform distribution."""
     # 1. Confident one-hot prediction: [1.0, 0.0, 0.0, 0.0]
-    one_hot = np.array([[[1.0, 0.0, 0.0, 0.0]]], dtype=np.float32)
-    h_min = compute_entropy_uncertainty(one_hot)
-    np.testing.assert_allclose(h_min, 0.0, atol=1e-5)
+    one_hot = torch.tensor([[[[1.0]], [[0.0]], [[0.0]], [[0.0]]]])  # (1, 4, 1, 1)
+    h_min = compute_entropy_torch(one_hot)
+    np.testing.assert_allclose(h_min.numpy(), 0.0, atol=1e-5)
 
     # 2. Maximum uncertainty (uniform): [0.25, 0.25, 0.25, 0.25]
-    uniform = np.array([[[0.25, 0.25, 0.25, 0.25]]], dtype=np.float32)
-    h_max = compute_normalized_entropy(uniform, num_classes=4)
-    np.testing.assert_allclose(h_max, 1.0, atol=1e-5)
+    uniform = torch.full((1, 4, 1, 1), 0.25)
+    h_max = compute_normalized_entropy_torch(uniform, num_classes=4)
+    np.testing.assert_allclose(h_max.numpy(), 1.0, atol=1e-5)
 
 
-def test_threshold_safety_gate():
-    """Gate must accept confident scans and reject highly uncertain scans."""
-    gate = ThresholdSafetyGate(uncertainty_threshold=0.20)
+def test_multi_signal_safety_gate_sensor_drop():
+    """Gate must reject an input with zeroed out/flat sensor channel."""
+    gate = MultiSignalClinicalSafetyGate(min_channel_activity=0.02)
 
-    # Confident scan -> Accept
-    confident_probs = np.zeros((10, 10, 4), dtype=np.float32)
-    confident_probs[:, :, 0] = 0.95
-    confident_probs[:, :, 1:] = 0.05 / 3.0
-    _, _, safe_clean = gate.evaluate(confident_probs)
-    assert safe_clean is True
+    # Clean input (both channels have signal variance)
+    img_clean = torch.randn(1, 2, 64, 64)
+    probs_clean = torch.full((1, 4, 64, 64), 0.25)
+    probs_clean[:, 0, :, :] = 0.90
+    probs_clean[:, 1:, :, :] = 0.10 / 3.0
+    res_clean = gate.evaluate(img_clean, probs_clean)
+    assert res_clean["sensor_failure_detected"] is False
 
-    # Uncertain scan -> Reject
-    uncertain_probs = np.full((10, 10, 4), 0.25, dtype=np.float32)
-    _, _, safe_corrupt = gate.evaluate(uncertain_probs)
-    assert safe_corrupt is False
+    # Corrupted input (Channel 1 zeroed out / sensor drop)
+    img_corrupt = img_clean.clone()
+    img_corrupt[:, 1, :, :] = 0.0  # std is 0.0
+    res_corrupt = gate.evaluate(img_corrupt, probs_clean)
+    assert res_corrupt["safe_to_automate"] is False
+    assert res_corrupt["sensor_failure_detected"] is True
+    assert res_corrupt["missing_channel_index"] == 1
 
 
-def test_heuristic_recovery():
-    """Heuristic recovery must preserve spatial dimensions and stay in [0, 1]."""
-    flair = np.random.uniform(0.0, 1.0, size=(128, 128))
-    synth_t1ce = heuristic_modality_synthesis(flair)
+def test_multi_signal_safety_gate_high_uncertainty():
+    """Gate must reject an active scan if foreground entropy exceeds threshold."""
+    gate = MultiSignalClinicalSafetyGate(
+        min_channel_activity=0.02, foreground_entropy_threshold=0.50
+    )
 
-    assert synth_t1ce.shape == (128, 128)
-    assert np.all(synth_t1ce >= 0.0)
-    assert np.all(synth_t1ce <= 1.0)
+    img_active = torch.randn(1, 2, 64, 64)
+    # High entropy on predicted foreground
+    probs_ambiguous = torch.zeros(1, 4, 64, 64)
+    probs_ambiguous[:, 0, :, :] = 0.10
+    probs_ambiguous[:, 1, :, :] = 0.30
+    probs_ambiguous[:, 2, :, :] = 0.30
+    probs_ambiguous[:, 3, :, :] = 0.30  # Foreground classes highly uncertain
+
+    res = gate.evaluate(img_active, probs_ambiguous)
+    assert res["safe_to_automate"] is False
+    assert res["reason"] == "High Uncertainty"

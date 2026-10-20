@@ -3,9 +3,8 @@ Unit Tests for Losses and Clinical Metrics (Dice & HD95)
 """
 
 import numpy as np
-import tensorflow as tf
-from src.losses.losses import strict_combined_loss, class_specific_tversky_loss
-from src.losses.metrics import fast_dice_np, correct_hd95, get_per_region_metrics
+import torch
+from src.losses.torch_losses import fast_dice_np, correct_hd95, get_brats_clinical_metrics, DiceLoss, CombinedLoss
 
 
 def test_dice_identical_masks():
@@ -58,8 +57,24 @@ def test_per_region_metrics():
     gt[50:60, 50:60] = 3
     pred[50:60, 50:60] = 3
 
-    metrics = get_per_region_metrics(gt, pred)
+    metrics = get_brats_clinical_metrics(gt, pred)
     assert "WT_Dice" in metrics
     assert "TC_Dice" in metrics
     assert "ET_Dice" in metrics
     assert metrics["ET_Dice"] > 0.99
+    assert metrics["WT_Dice"] > 0.99
+    assert metrics["TC_Dice"] > 0.99
+
+
+def test_combined_loss_backward():
+    """Verify gradient computation and backward pass through Combined Loss."""
+    criterion = CombinedLoss(dice_weight=0.5, ce_weight=0.5)
+    logits = torch.randn(2, 4, 32, 32, requires_grad=True)
+    target_idx = torch.randint(0, 4, (2, 32, 32))
+    target_onehot = torch.nn.functional.one_hot(target_idx, num_classes=4).permute(0, 3, 1, 2).float()
+
+    loss = criterion(logits, target_idx, target_onehot)
+    assert loss.item() > 0.0
+    loss.backward()
+    assert logits.grad is not None
+    assert torch.all(torch.isfinite(logits.grad))
