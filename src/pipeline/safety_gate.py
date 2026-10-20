@@ -4,13 +4,15 @@ Two-Stage Multi-Signal Clinical Safety Gate and Pipeline Step for FailSafeAI:
    (standard deviation). Catches dead/missing hardware sensors with 100% precision.
 2. Stage 2 (Predictive Foreground Entropy): Evaluates foreground uncertainty
    to detect anatomical ambiguities and subtle artifacts.
-3. Modality Recovery & Re-segmentation.
+3. Modality Recovery & Re-segmentation using genuine Inpainter checkpoint when available.
 """
 
+import os
 import numpy as np
 import torch
 import torch.nn.functional as F
 from .uncertainty import compute_normalized_entropy_torch
+from src.models.unet import TinyInpainter2D
 
 
 class MultiSignalClinicalSafetyGate:
@@ -86,6 +88,23 @@ class MultiSignalClinicalSafetyGate:
         }
 
 
+def load_default_inpainter(device="cpu"):
+    """
+    Attempts to load the trained TinyInpainter2D weights from results directory.
+    """
+    ckpt_path = os.path.abspath(
+        os.path.join(
+            os.path.dirname(__file__), "..", "..", "results", "tiny_inpainter_checkpoint.pt"
+        )
+    )
+    inpainter = TinyInpainter2D(in_channels=1, out_channels=1).to(device)
+    if os.path.isfile(ckpt_path):
+        inpainter.load_state_dict(torch.load(ckpt_path, map_location=device))
+        inpainter.eval()
+        return inpainter, True
+    return inpainter, False
+
+
 def run_pipeline_step(
     segmentation_model,
     mri_input,
@@ -110,13 +129,26 @@ def run_pipeline_step(
     eval_res = safety_gate.evaluate(mri_input, probs)
     was_rejected = not eval_res["safe_to_automate"]
     recovery_applied = False
+    recovery_method = "None"
     pred_final = pred_initial
 
     # 3. Recovery if Rejected
     if was_rejected:
         recovery_applied = True
         flair = mri_input[:, 0:1, :, :]
-        if inpainter_model is not None:
+        
+        # Load inpainter if not explicitly provided
+        if inpainter_model is None:
+            loaded_inp, has_weights = load_default_inpainter(device=device)
+            if has_weights:
+                inpainter_model = loaded_inp
+                recovery_method = "Trained Deep Inpainter (U-Net)"
+            else:
+                recovery_method = "Heuristic Baseline (FLAIR^1.5)"
+        else:
+            recovery_method = "Trained Deep Inpainter (U-Net)"
+
+        if inpainter_model is not None and recovery_method.startswith("Trained"):
             inpainter_model.eval()
             with torch.no_grad():
                 synth_t1ce = inpainter_model(flair)
@@ -135,5 +167,6 @@ def run_pipeline_step(
         "decision": eval_res["decision"],
         "was_rejected": was_rejected,
         "recovery_applied": recovery_applied,
+        "recovery_method": recovery_method,
         "pred_final": pred_final,
     }
