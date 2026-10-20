@@ -12,7 +12,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from .uncertainty import compute_normalized_entropy_torch
-from src.models.unet import TinyInpainter2D
+from .recovery import load_default_inpainter, recover_missing_t1ce
+from src.models.inpainter import TinyInpainter2D
 
 
 class MultiSignalClinicalSafetyGate:
@@ -88,23 +89,6 @@ class MultiSignalClinicalSafetyGate:
         }
 
 
-def load_default_inpainter(device="cpu"):
-    """
-    Attempts to load the trained TinyInpainter2D weights from results directory.
-    """
-    ckpt_path = os.path.abspath(
-        os.path.join(
-            os.path.dirname(__file__), "..", "..", "results", "tiny_inpainter_checkpoint.pt"
-        )
-    )
-    inpainter = TinyInpainter2D(in_channels=1, out_channels=1).to(device)
-    if os.path.isfile(ckpt_path):
-        inpainter.load_state_dict(torch.load(ckpt_path, map_location=device))
-        inpainter.eval()
-        return inpainter, True
-    return inpainter, False
-
-
 def run_pipeline_step(
     segmentation_model,
     mri_input,
@@ -137,23 +121,9 @@ def run_pipeline_step(
         recovery_applied = True
         flair = mri_input[:, 0:1, :, :]
         
-        # Load inpainter if not explicitly provided
-        if inpainter_model is None:
-            loaded_inp, has_weights = load_default_inpainter(device=device)
-            if has_weights:
-                inpainter_model = loaded_inp
-                recovery_method = "Trained Deep Inpainter (U-Net)"
-            else:
-                recovery_method = "Heuristic Baseline (FLAIR^1.5)"
-        else:
-            recovery_method = "Trained Deep Inpainter (U-Net)"
-
-        if inpainter_model is not None and recovery_method.startswith("Trained"):
-            inpainter_model.eval()
-            with torch.no_grad():
-                synth_t1ce = inpainter_model(flair)
-        else:
-            synth_t1ce = flair ** 1.5
+        synth_t1ce, recovery_method = recover_missing_t1ce(
+            flair, inpainter_model=inpainter_model, device=device
+        )
 
         recovered_input = torch.cat([flair, synth_t1ce], dim=1)
         with torch.no_grad():

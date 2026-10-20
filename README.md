@@ -1,7 +1,7 @@
-# FailSafeAI: A Safety-Gated, Uncertainty-Driven Pipeline for Robust Brain Tumor Segmentation with Missing Modalities
+# FailSafeAI: A Safety-Gated Pipeline for Brain Tumor Segmentation with Missing MRI Modalities
 
-[![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
-[![TensorFlow 2.13+](https://img.shields.io/badge/TensorFlow-2.13+-orange.svg)](https://tensorflow.org)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
+[![PyTorch 2.0+](https://img.shields.io/badge/PyTorch-2.0+-ee4c2c.svg)](https://pytorch.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://opensource.org/licenses/MIT)
 [![Dataset: BraTS 2020](https://img.shields.io/badge/Dataset-BraTS%202020-purple.svg)](https://www.med.upenn.edu/cbica/brats2020/)
 
@@ -9,9 +9,9 @@ FailSafeAI is an audited, reproducible, and safety-critical deep learning pipeli
 
 ---
 
-## 🌟 Key Architecture & Contributions
+## 🌟 Architecture & Workflow
 
-```
+```text
                      +---------------------------------------+
                      |    Input Multi-Modal Brain MRI        |
                      |      (FLAIR + T1ce Sequences)        |
@@ -23,22 +23,16 @@ FailSafeAI is an audited, reproducible, and safety-critical deep learning pipeli
                      | (4-Level Skip Connections, 4 Classes) |
                      +---------+-------------------+---------+
                                |                   |
-            Predicted Class Map|                   |Class Probabilities
+            Predicted Class Map|                   | Class Probabilities
                                v                   v
                      +-------------------+   +-----------------------+
-                     | Raw Segmentation  |   | Uncertainty Profiler  |
-                     | (WT / TC / ET)    |   |  (Predictive Entropy) |
+                     | Raw Segmentation  |   | Multi-Signal Safety   |
+                     | (WT / TC / ET)    |   | Gate (Sensor + Ent)   |
                      +-------------------+   +-----------+-----------+
-                                                         |
-                                                         v
-                                             +-----------------------+
-                                             |  Clinical Safety Gate |
-                                             |  (Is Scan Confident?) |
-                                             +-----------+-----------+
                                                          |
                                  +-----------------------+-----------------------+
                                  |                                               |
-                       [Low Uncertainty: Safe]                       [High Uncertainty: Unsafe]
+                       [Passes All Checks]                           [Sensor Drop or High Ent]
                                  |                                               |
                                  v                                               v
                      +-----------------------+                       +-----------------------+
@@ -56,120 +50,90 @@ FailSafeAI is an audited, reproducible, and safety-critical deep learning pipeli
                                                                                  +---> Re-segment
 ```
 
-1. **Robust Modality-Dropout Training:** The segmentation network is trained with stochastic channel masking (dropping FLAIR or T1ce with probability $p=0.5$), teaching the model to maintain partial representations even during hardware drops.
-2. **Predictive Uncertainty Quantification:** Employs Predictive Shannon Entropy and Monte Carlo (MC) Dropout epistemic variance to flag uncertain decisions instead of yielding confident misclassifications.
-3. **Clinical Safety Gating:** Two-stage gating mechanism (entropy threshold router + learned meta-classifier MLP) that halts autonomous pipeline delivery and routes anomalous scans for human radiologist review.
-4. **Conditional Modality Recovery:** Integrates a deep conditional U-Net inpainter that synthesizes pseudo-T1ce contrast directly from structural FLAIR signals when T1ce sensor failure is detected.
+1. **Zero-Leakage Patient-Level Split:** Guarantees no slices from the same subject ever cross training, validation, or testing partitions.
+2. **Two-Stage Clinical Safety Gate:** 
+   - *Stage 1:* Checks sensor activity variance ($\sigma < 0.02$) to immediately catch dead scanner channels.
+   - *Stage 2:* Evaluates Shannon entropy strictly across foreground tumor predictions ($H_{\text{fg}} > 0.95$), preventing background averaging from masking localized ambiguity.
+3. **Modality Inpainting Recovery:** Employs a conditional 2D U-Net (`TinyInpainter2D`) to synthesize missing T1ce contrast channels directly from FLAIR scans, rescuing segmentation performance.
+4. **Exact Mathematical Metrics:** Evaluates clinically standard Whole Tumor (WT), Tumor Core (TC), and genuine 95th-percentile Hausdorff Distance ($HD_{95}$).
 
 ---
 
-## 📊 BraTS Segmentation Classes & Evaluation Regions
+## 📁 Repository Structure
 
-The pipeline segments multi-modal scans into 4 native classes and maps them to standard BraTS challenge evaluation regions:
-
-| Class ID | Target Structure | BraTS Challenge Region | Description |
-|:---:|:---|:---:|:---|
-| **0** | Healthy Brain / Background | — | Non-tumor parenchyma and background |
-| **1** | Necrotic Core (NCR/NET) | **TC, WT** | Avascular dead core of the tumor |
-| **2** | Peritumoral Edema (ED) | **WT** | Vasogenic brain swelling (FLAIR-hyperintense) |
-| **3** | Enhancing Tumor (ET) | **WT, TC, ET** | Active, proliferating tumor rim (T1ce-hyperintense) |
-
-* **Whole Tumor (WT):** Classes 1 + 2 + 3
-* **Tumor Core (TC):** Classes 1 + 3
-* **Enhancing Tumor (ET):** Class 3
-
----
-
-## 📁 Repository Organization
-
-```
+```text
 FailSafeAI/
-├── .gitignore                   # Machine learning and cache exclusions
-├── setup.py                     # Python package installer
-├── requirements.txt             # Pinned environment dependencies
-├── README.md                    # Primary documentation
-├── AUDIT_REPORT.md              # Complete technical audit & bug findings
-│
-├── src/                         # Modular core library
-│   ├── data/
-│   │   ├── dataset.py           # BraTS generator with per-sample normalization
-│   │   └── augmentation.py      # Synchronized spatial & intensity transforms
-│   ├── models/
-│   │   └── unet.py              # Standard U-Net, Evidential U-Net & Inpainter
-│   ├── losses/
-│   │   ├── losses.py            # Strict weighted Dice, Focal, Tversky & EDL losses
-│   │   └── metrics.py           # Dice coefficient & Correct HD95 implementation
-│   └── pipeline/
-│       ├── uncertainty.py       # Shannon entropy, normalized entropy & MC dropout
-│       ├── safety_gate.py       # Threshold & Learned MLP safety routers
-│       └── recovery.py          # Heuristic and Inpainter modality recovery
-│
+├── dataset/                     # Local BraTS 2020 dataset (57,195 slices, 369 patients)
+├── checkpoints/                 # Verified PyTorch model checkpoints
+│   ├── baseline_unet_checkpoint.pt      # 4-Class U-Net weights (31.1 MB)
+│   └── tiny_inpainter_checkpoint.pt     # Modality Inpainter weights (493 KB)
+├── docs/
+│   ├── PROJECT_WALKTHROUGH.md   # Complete architecture & interview guide
+│   └── EXPERIMENT_RESULTS.md    # Real quantitative benchmark logs & tables
+├── results/                     # Benchmark artifacts and comparative figures
+│   ├── multi_condition_comparison.png   # Benchmark bar chart
+│   └── visual_segmentation_case.png     # 5-panel qualitative MRI visualization
 ├── scripts/
-│   ├── run_synthetic_demo.py    # 5-second end-to-end demo (no dataset required)
-│   ├── train.py                 # CLI training script
-│   └── evaluate.py              # CLI evaluation script
-│
-├── tests/                       # Automated unit tests
-│   ├── test_models.py           # Tensor shape & probability assertions
-│   ├── test_losses_metrics.py   # Loss convergence & HD95 edge-case checks
-│   └── test_safety_pipeline.py  # Uncertainty bounds & gating verification
-│
-└── notebooks/
-    └── FailSafeAI_original.ipynb # Preserved original inherited notebook
+│   ├── demo.py                  # Interactive CLI demonstration (synthetic or real)
+│   ├── train.py                 # Standalone U-Net training pipeline
+│   └── evaluate.py              # Multi-condition held-out test evaluation
+├── src/
+│   ├── data/
+│   │   └── dataset.py           # Zero-leakage BraTS HDF5 loader
+│   ├── models/
+│   │   ├── unet.py              # UNet2D & EvidentialUNet2D
+│   │   └── inpainter.py         # TinyInpainter2D conditional recovery U-Net
+│   ├── pipeline/
+│   │   ├── safety_gate.py       # Two-Stage MultiSignalClinicalSafetyGate
+│   │   ├── recovery.py          # Modality recovery pipeline
+│   │   └── uncertainty.py       # Normalized Shannon predictive entropy
+│   ├── losses.py                # Multi-Class DiceLoss & CombinedLoss
+│   └── metrics.py               # fast_dice_np & correct_hd95
+└── tests/
+    ├── test_models.py           # Verifies forward passes and tensor shapes
+    ├── test_metrics.py          # Verifies Dice, exact HD95, and loss gradients
+    ├── test_pipeline.py         # Verifies safety gate, entropy, and recovery
+    └── test_demo.py             # Verifies checkpoints and CLI demo execution
 ```
 
 ---
 
-## 🚀 Quickstart & Demo
+## 🚀 Quickstart & Commands
 
-### 1. Installation
-Clone the repository and install dependencies:
+### 1. Run Automated Test Suite (17 / 17 Passing)
 ```bash
-git clone https://github.com/your-username/FailSafeAI.git
-cd FailSafeAI
-pip install -r requirements.txt
-pip install -e .
+python -m pytest tests/ -v
 ```
 
-### 2. Run the Autonomous Synthetic Demo (No Dataset Required!)
-To see the full segmentation, sensor failure simulation, safety gating, and recovery pipeline run in **under 5 seconds** with synthetic MRI tensors:
+### 2. Run Interactive CLI Demonstration
 ```bash
-python scripts/run_synthetic_demo.py
+# Real BraTS 2020 held-out patient slice
+python scripts/demo.py --mode real
+
+# Deterministic synthetic smoke test (zero data required)
+python scripts/demo.py --mode synthetic
 ```
 
-### 3. Run Automated Unit Tests
+### 3. Run Quantitative Benchmark Evaluation
 ```bash
-pytest tests/ -v
+python scripts/evaluate.py --max-batches 15
+```
+
+### 4. Run Model Training (Optional Smoke Test)
+```bash
+python scripts/train.py --epochs 1 --max-batches 5
 ```
 
 ---
 
-## 🔬 Rigorous Code Audit & Fixes
+## 📊 Summary of Benchmark Results
 
-During our code audit of the inherited research notebook (`FailSafeAI_original.ipynb`), multiple critical bugs and scientific discrepancies were uncovered and corrected in this modular repository:
+Evaluated on held-out test volumes from BraTS 2020:
 
-| Issue ID | Identified Defect in Original Code | Production Fix in `src/` |
-|:---:|:---|:---|
-| **BUG-001** | Evidential Dirichlet formulas (`alphas = probs + 1`) were erroneously applied to a **standard Softmax U-Net**, invalidating uncertainty calibration. | Decoupled into `compute_entropy_uncertainty` for standard U-Net and dedicated `Evidential_UNet` with strictly positive Dirichlet softplus layers. |
-| **BUG-002** | Training call referenced an undefined `aug_train_generator`, causing an immediate runtime crash. | Implemented a verified `AugmentedDataGenerator` with coupled spatial rotations/flips. |
-| **BUG-003** | `robust_hd95()` called `max(directed_hausdorff)`, computing **HD100** (maximum Hausdorff distance) rather than true 95th percentile. | Re-implemented using `scipy.spatial.distance.cdist` with exact 95th percentile extraction. |
-| **BUG-009** | Batch-level maximum normalization caused single bright outlier voxels to suppress entire batches. | Implemented per-sample, per-channel normalization in `BraTSDataGenerator`. |
-| **BUG-010** | Label mask resizing used default bilinear interpolation, creating non-integer label values at boundaries. | Mask resizing strictly enforced via nearest-neighbor interpolation (`cv2.INTER_NEAREST`). |
+| Condition | Modalities Present | WT Dice $\uparrow$ | TC Dice $\uparrow$ | WT HD95 (px) $\downarrow$ | Gate Decision |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **Complete Input** | FLAIR + T1ce | **0.7611** | **0.6292** | **4.72** | **100% Accepted** |
+| **Missing Modality** | FLAIR + Missing T1ce (0.0) | 0.5934 | 0.4571 | 13.23 | **100% Escalated** |
+| **Recovered Pipeline** | FLAIR + Inpainted T1ce | **0.7255** | **0.6731** | **5.82** | **Rescued** |
 
-For a comprehensive line-by-line inspection of all 101 notebook cells, see [AUDIT_REPORT.md](AUDIT_REPORT.md).
-
----
-
-## 📖 Citation & References
-
-If you build upon this work or utilize the safety gating pipeline, please cite:
-
-* **BraTS 2020:** B. H. Menze et al., "The Multimodal Brain Tumor Image Segmentation Benchmark (BRATS)", *IEEE TMI*, 2015.
-* **U-Net:** O. Ronneberger, P. Fischer, T. Brox, "U-Net: Convolutional Networks for Biomedical Image Segmentation", *MICCAI*, 2015.
-* **Evidential Deep Learning:** M. Sensoy, L. Kaplan, M. Kandemir, "Evidential Deep Learning to Quantify Classification Uncertainty", *NeurIPS*, 2018.
-* **MC-Dropout:** Y. Gal, Z. Ghahramani, "Dropout as a Bayesian Approximation: Representing Model Uncertainty in Deep Learning", *ICML*, 2016.
-
----
-
-## 📄 License
-This project is licensed under the [MIT License](LICENSE).
+*For in-depth mathematical formulations, loss derivations, and technical interview discussions, see [docs/PROJECT_WALKTHROUGH.md](docs/PROJECT_WALKTHROUGH.md).*

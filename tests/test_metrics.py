@@ -1,10 +1,16 @@
 """
 Unit Tests for Losses and Clinical Metrics (Dice & HD95)
+Verifies:
+- Binary and Multi-Class Dice computation
+- Exact 95th Percentile Hausdorff Distance (HD95) edge cases
+- BraTS Composite Regions (WT, TC, ET)
+- Combined Loss (CrossEntropy + Dice) and backpropagation
 """
 
 import numpy as np
 import torch
-from src.losses.losses import fast_dice_np, correct_hd95, get_brats_clinical_metrics, DiceLoss, CombinedLoss
+from src.metrics import fast_dice_np, correct_hd95, get_brats_clinical_metrics
+from src.losses import DiceLoss, CombinedLoss
 
 
 def test_dice_identical_masks():
@@ -34,7 +40,7 @@ def test_hd95_identical_masks():
 
 
 def test_hd95_empty_mask_handling():
-    """Empty mask must return penalty without crashing."""
+    """Empty mask must return penalty distance without crashing."""
     empty = np.zeros((128, 128), dtype=np.uint8)
     mask = np.zeros((128, 128), dtype=np.uint8)
     mask[50:60, 50:60] = 1

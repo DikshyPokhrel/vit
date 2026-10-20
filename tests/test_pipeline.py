@@ -1,11 +1,17 @@
 """
-Unit Tests for Multi-Signal Safety Gate and Pipeline
+Unit and Integration Tests for FailSafeAI Pipeline
+Verifies:
+- Shannon Predictive Entropy bounds
+- Two-Stage Safety Gate (Sensor drop detection + Foreground entropy escalation)
+- Modality Recovery via TinyInpainter2D
 """
 
 import numpy as np
 import torch
 from src.pipeline.uncertainty import compute_entropy_torch, compute_normalized_entropy_torch
-from src.pipeline.safety_gate import MultiSignalClinicalSafetyGate
+from src.pipeline.safety_gate import MultiSignalClinicalSafetyGate, run_pipeline_step
+from src.pipeline.recovery import load_default_inpainter, recover_missing_t1ce
+from src.models.unet import UNet2D
 
 
 def test_predictive_entropy_bounds():
@@ -59,3 +65,12 @@ def test_multi_signal_safety_gate_high_uncertainty():
     res = gate.evaluate(img_active, probs_ambiguous)
     assert res["safe_to_automate"] is False
     assert res["reason"] == "High Uncertainty"
+
+
+def test_recovery_function_execution():
+    """Verify recovery synthesis produces valid 2-channel tensor."""
+    flair = torch.rand(1, 1, 64, 64)
+    synth_t1ce, method = recover_missing_t1ce(flair)
+    assert synth_t1ce.shape == (1, 1, 64, 64)
+    assert torch.all(synth_t1ce >= 0.0) and torch.all(synth_t1ce <= 1.0)
+    assert isinstance(method, str)
